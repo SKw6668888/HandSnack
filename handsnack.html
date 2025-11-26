@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>手势贪吃蛇 (MediaPipe)</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #222;
+            overflow: hidden;
+            font-family: 'Arial', sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        #game-container {
+            position: relative;
+            width: 100%;
+            height: 100%;
+        }
+
+        /* 隐藏原始视频元素，我们将在Canvas上绘制 */
+        #input_video {
+            display: none;
+        }
+
+        #output_canvas {
+            position: absolute;
+            left: 0;
+            top: 0;
+            width: 100%;
+            height: 100%;
+            display: block;
+        }
+
+        #ui-layer {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            z-index: 10;
+            pointer-events: none; /* 让点击穿透到画布 */
+        }
+
+        .score-board {
+            background: rgba(0, 0, 0, 0.6);
+            color: #fff;
+            padding: 10px 20px;
+            border-radius: 20px;
+            font-size: 24px;
+            font-weight: bold;
+            border: 2px solid #00ff88;
+            box-shadow: 0 0 10px #00ff88;
+        }
+
+        #loading {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: white;
+            font-size: 24px;
+            text-align: center;
+            background: rgba(0,0,0,0.8);
+            padding: 20px;
+            border-radius: 10px;
+            z-index: 20;
+        }
+        
+        .instruction {
+            font-size: 16px;
+            color: #aaa;
+            margin-top: 10px;
+        }
+    </style>
+    <!-- 引入 MediaPipe Hands 和 Camera Utils -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+<div id="game-container">
+    <video id="input_video"></video>
+    <canvas id="output_canvas"></canvas>
+    
+    <div id="ui-layer">
+        <div class="score-board">分数: <span id="score">0</span></div>
+    </div>
+
+    <div id="loading">
+        <div>正在加载 AI 模型...</div>
+        <div class="instruction">请允许摄像头权限，并伸出食指进行控制</div>
+    </div>
+</div>
+
+<script>
+    // --- 游戏配置 ---
+    const CONFIG = {
+        snakeColor: '#00ff88',
+        snakeHeadColor: '#ffffff',
+        appleColor: '#ff4444',
+        snakeWidth: 20,       // 蛇身宽度
+        segmentSpacing: 10,   // 蛇身节点间距
+        initialLength: 10,    // 初始长度
+        growthPerApple: 5     // 吃到苹果增加的长度
+    };
+
+    // --- 变量初始化 ---
+    const videoElement = document.getElementById('input_video');
+    const canvasElement = document.getElementById('output_canvas');
+    const canvasCtx = canvasElement.getContext('2d');
+    const scoreElement = document.getElementById('score');
+    const loadingElement = document.getElementById('loading');
+
+    let score = 0;
+    let canvasWidth = window.innerWidth;
+    let canvasHeight = window.innerHeight;
+
+    // 蛇的状态
+    // 蛇身由一系列点组成 [{x, y}, {x, y}...]
+    let snake = []; 
+    let apple = { x: 0, y: 0, radius: 15 };
+    
+    // 初始化蛇
+    function initSnake() {
+        snake = [];
+        const startX = canvasWidth / 2;
+        const startY = canvasHeight / 2;
+        for (let i = 0; i < CONFIG.initialLength; i++) {
+            snake.push({ x: startX, y: startY + i * CONFIG.segmentSpacing });
+        }
+        respawnApple();
+    }
+
+    // 生成苹果
+    function respawnApple() {
+        // 留出边距避免生成在屏幕边缘
+        const padding = 50;
+        apple.x = padding + Math.random() * (canvasWidth - padding * 2);
+        apple.y = padding + Math.random() * (canvasHeight - padding * 2);
+    }
+
+    // 调整画布尺寸
+    function resizeCanvas() {
+        canvasElement.width = window.innerWidth;
+        canvasElement.height = window.innerHeight;
+        canvasWidth = canvasElement.width;
+        canvasHeight = canvasElement.height;
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+    initSnake();
+
+    // --- 游戏逻辑更新 ---
+    function updateSnake(targetX, targetY) {
+        // 1. 更新蛇头位置 (直接跟随食指)
+        // 注意：因为我们做了镜像翻转，所以逻辑坐标系和绘制坐标系需要处理
+        // 这里 targetX, targetY 是已经映射到画布像素坐标的值
+        
+        let head = snake[0];
+        
+        // 简单的平滑处理，让蛇头不那么抖动 (Lerp)
+        const lerpFactor = 0.4; 
+        head.x += (targetX - head.x) * lerpFactor;
+        head.y += (targetY - head.y) * lerpFactor;
+
+        // 2. 更新蛇身 (反向运动学/拖拽逻辑)
+        for (let i = 1; i < snake.length; i++) {
+            let prev = snake[i - 1];
+            let curr = snake[i];
+
+            // 计算当前节点指向前一个节点的向量
+            let dx = prev.x - curr.x;
+            let dy = prev.y - curr.y;
+            let distance = Math.sqrt(dx * dx + dy * dy);
+
+            // 如果距离大于设定的间距，拉动当前节点
+            if (distance > CONFIG.segmentSpacing) {
+                let ratio = (distance - CONFIG.segmentSpacing) / distance;
+                curr.x += dx * ratio;
+                curr.y += dy * ratio;
+            }
+        }
+    }
+
+    function checkCollision() {
+        const head = snake[0];
+        // 计算蛇头与苹果的距离
+        const dx = head.x - apple.x;
+        const dy = head.y - apple.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+
+        // 判定碰撞 (蛇宽半径 + 苹果半径)
+        if (distance < (CONFIG.snakeWidth / 2 + apple.radius)) {
+            // 吃掉苹果
+            score++;
+            scoreElement.innerText = score;
+            respawnApple();
+            
+            // 蛇变长 (在尾部添加节点，位置重叠在最后一个节点)
+            const tail = snake[snake.length - 1];
+            for(let k=0; k<CONFIG.growthPerApple; k++) {
+                snake.push({ x: tail.x, y: tail.y });
+            }
+        }
+    }
+
+    function drawGame() {
+        // 绘制苹果 (红色圆形)
+        canvasCtx.beginPath();
+        canvasCtx.arc(apple.x, apple.y, apple.radius, 0, 2 * Math.PI);
+        canvasCtx.fillStyle = CONFIG.appleColor;
+        canvasCtx.shadowBlur = 20;
+        canvasCtx.shadowColor = CONFIG.appleColor;
+        canvasCtx.fill();
+        canvasCtx.shadowBlur = 0; // 重置阴影
+        canvasCtx.closePath();
+
+        // 绘制蛇
+        // 从尾巴画到头，这样头部会覆盖在身体上面
+        for (let i = snake.length - 1; i >= 0; i--) {
+            const segment = snake[i];
+            const isHead = (i === 0);
+            
+            canvasCtx.beginPath();
+            // 身体尺寸稍微有些变化，产生动态感
+            const size = isHead ? CONFIG.snakeWidth * 1.2 : CONFIG.snakeWidth * (1 - i/snake.length * 0.5); 
+            
+            canvasCtx.arc(segment.x, segment.y, size / 2, 0, 2 * Math.PI);
+            
+            if (isHead) {
+                canvasCtx.fillStyle = CONFIG.snakeHeadColor;
+                canvasCtx.shadowBlur = 15;
+                canvasCtx.shadowColor = 'white';
+            } else {
+                canvasCtx.fillStyle = CONFIG.snakeColor;
+                canvasCtx.shadowBlur = 0;
+            }
+            
+            canvasCtx.fill();
+            canvasCtx.closePath();
+        }
+        // 重置阴影
+        canvasCtx.shadowBlur = 0;
+    }
+
+    // --- MediaPipe 处理 ---
+    function onResults(results) {
+        // 隐藏加载层
+        loadingElement.style.display = 'none';
+
+        // 1. 准备画布
+        canvasCtx.save();
+        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+        // 2. 绘制摄像头视频流
+        // 关键：为了实现镜像效果，我们需要翻转 X 轴
+        canvasCtx.translate(canvasElement.width, 0);
+        canvasCtx.scale(-1, 1);
+        canvasCtx.drawImage(
+            results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+        // 3. 处理手势数据
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            const landmarks = results.multiHandLandmarks[0];
+            
+            // 获取食指指尖 (Landmark Index 8)
+            // MediaPipe 返回的是归一化坐标 (0.0 - 1.0)
+            const indexFingerTip = landmarks[8];
+            
+            // 坐标转换
+            // x: MediaPipe的x是从左到右(0->1)。
+            // 因为我们在canvas上做了 scale(-1, 1)，绘图坐标系是翻转的。
+            // 为了让蛇画在正确的位置（视觉上跟随手指），我们直接使用 x * width。
+            // 因为 Canvas 已经被翻转了，所以在翻转的坐标系里画 (0.2 * width) 会出现在视觉的右侧（如果原图在左侧）。
+            // 这符合镜像直觉。
+            const pixelX = indexFingerTip.x * canvasWidth;
+            const pixelY = indexFingerTip.y * canvasHeight;
+
+            // 更新游戏逻辑
+            updateSnake(pixelX, pixelY);
+            checkCollision();
+        }
+
+        // 4. 绘制游戏元素 (蛇和苹果)
+        // 注意：此时 context 仍然是翻转的 (scale(-1, 1))
+        // 所以我们在 updateSnake 中传入的坐标在绘制时会被正确镜像
+        drawGame();
+
+        canvasCtx.restore();
+    }
+
+    // --- 初始化 MediaPipe Hands ---
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+
+    hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    // --- 启动摄像头 ---
+    const camera = new Camera(videoElement, {
+        onFrame: async () => {
+            await hands.send({image: videoElement});
+        },
+        width: 1280,
+        height: 720
+    });
+    
+    camera.start();
+
+</script>
+</body>
+</html>
